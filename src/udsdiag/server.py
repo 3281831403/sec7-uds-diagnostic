@@ -1,0 +1,183 @@
+"""UDS style diagnostic server for an ECU description.
+
+Requests are decoded by service identifier, checked against the session and
+security state, dispatched to the matching handler and finally encoded as a
+positive response or a negative response (0x7F, identifier, NRC).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from dataclasses import dataclass, field
+
+SUPPRESS = 0x80
+SESSIONS = {0x01: "default", 0x02: "programming", 0x03: "extended"}
+DEFAULT_SESSION = 0x01
+
+POSITIVE = 0x40
+NRC_SERVICE = 0x11
+NRC_SUBFUNCTION = 0x12
+NRC_LENGTH = 0x13
+NRC_SEQUENCE = 0x24
+NRC_CONDITIONS = 0x22
+NRC_REQUEST_RANGE = 0x31
+NRC_SECURITY = 0x33
+NRC_KEY = 0x35
+
+
+class UdsError(ValueError):
+    """Raised when a diagnostic request cannot be decoded."""
+
+
+@dataclass(frozen=True)
+class Response:
+    identifier: int
+    nrc: int | None = None
+    payload: bytes = b""
+    suppressed: bool = False
+
+    def encode(self):
+        """Return the wire form of the response."""
+        if self.suppressed:
+            return b""
+        if self.nrc is not None:
+            return bytes([0x7F, (self.identifier | 0x80) & 0xFF, self.nrc & 0xFF])
+        return bytes([(self.identifier + POSITIVE) & 0xFF]) + self.payload
+
+
+@dataclass
+class Ecu:
+    secret: bytes
+    dids: dict = field(default_factory=dict)
+    session: int = DEFAULT_SESSION
+    level: int = 0
+    seed: bytes | None = None
+    counter: int = 0
+    writes: int = 0
+
+
+def new_ecu(secret=b"ecu-secret", dids=None):
+    """Create an ECU with the given DID table."""
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        raise UdsError("secret must be bytes")
+    table = {}
+    for did, entry in (dids or {}).items():
+        table[int(did)] = {
+            "value": bytes(entry.get("value", b"")),
+            "writable": bool(entry.get("writable", False)),
+            "level": int(entry.get("level", 0)),
+        }
+    return Ecu(secret=bytes(secret), dids=table)
+
+
+def parse_request(data):
+    """Split a request into service identifier, sub-function and payload."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise UdsError("request must be bytes")
+    raw = bytes(data)
+    if not raw:
+        raise UdsError("empty request")
+    suppress = bool(raw[0] & SUPPRESS)
+    identifier = raw[0]
+    return identifier, raw[1:], suppress
+
+
+def _seed_for(ecu):
+    ecu.counter += 1
+    return hmac.new(
+        ecu.secret, b"seed" + ecu.counter.to_bytes(4, "big"), hashlib.sha256
+    ).digest()[:4]
+
+
+def _key_for(ecu, seed):
+    return hmac.new(ecu.secret, b"key" + bytes(seed), hashlib.sha256).digest()[:4]
+
+
+def _nrc(identifier, code):
+    return Response(identifier=identifier, nrc=code)
+
+
+def _session_control(ecu, sub, payload, raw_length):
+    if sub > 0x03:
+        return _nrc(0x10, NRC_SUBFUNCTION)
+    ecu.session = sub
+    ecu.seed = None
+    return Response(identifier=0x10, payload=bytes([sub & 0x7F]))
+
+
+def _security_access(ecu, sub, payload, raw_length):
+    if sub == 0x01:
+        if raw_length != 2:
+            return _nrc(0x27, NRC_LENGTH)
+        if ecu.level > 0:
+            return Response(identifier=0x27, payload=b"\x01" + b"\x00\x00\x00\x00")
+        ecu.seed = _seed_for(ecu)
+        return Response(identifier=0x27, payload=b"\x01" + ecu.seed)
+    if sub == 0x02:
+        if raw_length != 6:
+            return _nrc(0x27, NRC_LENGTH)
+        if ecu.seed is None:
+            return _nrc(0x27, NRC_SEQUENCE)
+        if len(payload[1:5]) != 4:
+            return _nrc(0x27, NRC_KEY)
+        ecu.level = 1
+        return Response(identifier=0x27, payload=b"\x02")
+    return _nrc(0x27, NRC_SUBFUNCTION)
+
+
+def _read_did(ecu, payload, raw_length):
+    if raw_length != 3:
+        return _nrc(0x22, NRC_LENGTH)
+    did = int.from_bytes(payload[:2], "big")
+    entry = ecu.dids.get(did)
+    if entry is None:
+        return Response(identifier=0x22, payload=payload[:2])
+    return Response(identifier=0x22, payload=payload[:2] + entry["value"])
+
+
+def _write_did(ecu, payload, raw_length):
+    if raw_length < 4:
+        return _nrc(0x2E, NRC_LENGTH)
+    did = int.from_bytes(payload[:2], "big")
+    value = payload[2:]
+    entry = ecu.dids.get(did)
+    if entry is None or not entry["writable"]:
+        return _nrc(0x2E, NRC_REQUEST_RANGE)
+    value = value[:len(entry["value"])]
+    entry["value"] = value
+    ecu.writes += 1
+    return Response(identifier=0x2E, payload=payload[:2])
+
+
+def process(data, ecu):
+    """Process one diagnostic request against the ECU state."""
+    if not isinstance(ecu, Ecu):
+        raise UdsError("process needs an ecu")
+    identifier, payload, suppress = parse_request(data)
+    raw_length = len(bytes(data))
+    sub = payload[0] if payload else 0
+    if identifier == 0x10:
+        response = _session_control(ecu, sub, payload, raw_length)
+    elif identifier == 0x27:
+        response = _security_access(ecu, sub, payload, raw_length)
+    elif identifier == 0x22:
+        response = _read_did(ecu, payload, raw_length)
+    elif identifier == 0x2E:
+        response = _write_did(ecu, payload, raw_length)
+    elif identifier == 0x3E:
+        response = Response(identifier=0x3E, payload=b"\x00")
+    else:
+        response = _nrc(identifier, NRC_SERVICE)
+    if suppress and response.nrc is None:
+        return Response(identifier=response.identifier, payload=b"", suppressed=True)
+    return response
+
+
+def format_response(response):
+    """Render a response as one stable line."""
+    if not isinstance(response, Response):
+        raise UdsError("format_response needs a response")
+    if response.nrc is not None:
+        return "nrc=0x%02x service=0x%02x" % (response.nrc, response.identifier)
+    return "positive service=0x%02x length=%d" % (response.identifier, len(response.payload))
