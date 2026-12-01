@@ -42,7 +42,7 @@ class Response:
         if self.suppressed:
             return b""
         if self.nrc is not None:
-            return bytes([0x7F, (self.identifier | 0x80) & 0xFF, self.nrc & 0xFF])
+            return bytes([0x7F, self.identifier & 0xFF, self.nrc & 0xFF])
         return bytes([(self.identifier + POSITIVE) & 0xFF]) + self.payload
 
 
@@ -72,14 +72,18 @@ def new_ecu(secret=b"ecu-secret", dids=None):
 
 
 def parse_request(data):
-    """Split a request into service identifier, sub-function and payload."""
+    """Split a request into service identifier, sub-function and payload.
+
+    The high bit of the first byte is the response-suppression bit; it is
+    stripped before the remainder is interpreted as the service identifier.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise UdsError("request must be bytes")
     raw = bytes(data)
     if not raw:
         raise UdsError("empty request")
     suppress = bool(raw[0] & SUPPRESS)
-    identifier = raw[0]
+    identifier = raw[0] & 0x7F
     return identifier, raw[1:], suppress
 
 
@@ -99,11 +103,16 @@ def _nrc(identifier, code):
 
 
 def _session_control(ecu, sub, payload, raw_length):
-    if sub > 0x03:
+    if raw_length != 2:
+        return _nrc(0x10, NRC_LENGTH)
+    if sub not in SESSIONS:
         return _nrc(0x10, NRC_SUBFUNCTION)
+    # Rejections above leave the state untouched; a successful session switch
+    # always drops the security level and any pending seed.
     ecu.session = sub
+    ecu.level = 0
     ecu.seed = None
-    return Response(identifier=0x10, payload=bytes([sub & 0x7F]))
+    return Response(identifier=0x10, payload=bytes([sub]))
 
 
 def _security_access(ecu, sub, payload, raw_length):
@@ -111,7 +120,10 @@ def _security_access(ecu, sub, payload, raw_length):
         if raw_length != 2:
             return _nrc(0x27, NRC_LENGTH)
         if ecu.level > 0:
-            return Response(identifier=0x27, payload=b"\x01" + b"\x00\x00\x00\x00")
+            # Already unlocked: report the all-zero seed and keep no pending
+            # seed instead of handing out a reusable one.
+            ecu.seed = None
+            return Response(identifier=0x27, payload=b"\x01\x00\x00\x00\x00")
         ecu.seed = _seed_for(ecu)
         return Response(identifier=0x27, payload=b"\x01" + ecu.seed)
     if sub == 0x02:
@@ -119,9 +131,14 @@ def _security_access(ecu, sub, payload, raw_length):
             return _nrc(0x27, NRC_LENGTH)
         if ecu.seed is None:
             return _nrc(0x27, NRC_SEQUENCE)
-        if len(payload[1:5]) != 4:
+        expected = _key_for(ecu, ecu.seed)
+        if not hmac.compare_digest(expected, bytes(payload[1:5])):
+            # Rejected key: state (including the pending seed) is preserved.
             return _nrc(0x27, NRC_KEY)
         ecu.level = 1
+        # The seed is single-use: a successful unlock invalidates it so the
+        # same key cannot be replayed.
+        ecu.seed = None
         return Response(identifier=0x27, payload=b"\x02")
     return _nrc(0x27, NRC_SUBFUNCTION)
 
@@ -132,20 +149,26 @@ def _read_did(ecu, payload, raw_length):
     did = int.from_bytes(payload[:2], "big")
     entry = ecu.dids.get(did)
     if entry is None:
-        return Response(identifier=0x22, payload=payload[:2])
+        return _nrc(0x22, NRC_REQUEST_RANGE)
     return Response(identifier=0x22, payload=payload[:2] + entry["value"])
 
 
 def _write_did(ecu, payload, raw_length):
-    if raw_length < 4:
+    # A frame too short to carry the two-byte identifier cannot be dispatched.
+    if raw_length < 3:
         return _nrc(0x2E, NRC_LENGTH)
     did = int.from_bytes(payload[:2], "big")
-    value = payload[2:]
     entry = ecu.dids.get(did)
+    # Contracted check order: identifier exists and is writable, then the
+    # security level, then the length. Each rejection leaves state untouched.
     if entry is None or not entry["writable"]:
         return _nrc(0x2E, NRC_REQUEST_RANGE)
-    value = value[:len(entry["value"])]
-    entry["value"] = value
+    if ecu.level < entry["level"]:
+        return _nrc(0x2E, NRC_SECURITY)
+    value = payload[2:]
+    if raw_length < 4 or len(value) != len(entry["value"]):
+        return _nrc(0x2E, NRC_LENGTH)
+    entry["value"] = bytes(value)
     ecu.writes += 1
     return Response(identifier=0x2E, payload=payload[:2])
 
@@ -169,6 +192,8 @@ def process(data, ecu):
         response = Response(identifier=0x3E, payload=b"\x00")
     else:
         response = _nrc(identifier, NRC_SERVICE)
+    # The suppression bit only mutes positive responses; a negative response
+    # is always emitted in full.
     if suppress and response.nrc is None:
         return Response(identifier=response.identifier, payload=b"", suppressed=True)
     return response
